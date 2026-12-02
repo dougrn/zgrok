@@ -80,7 +80,8 @@ zgrok/
 {
   "server_ws_url": "wss://zgrok.seudominio.com/zgrok-ws",
   "auth_token": "seu_token_aqui_ou_vazio",
-  "default_local_host": "127.0.0.1"
+  "default_local_host": "127.0.0.1",
+  "request_timeout": 300
 }
 ```
 
@@ -91,6 +92,10 @@ zgrok/
 
 # Ou definindo um ID fixo customizado:
 .\zgrok.exe 5010 --id 74jj5d
+
+# Ou definindo um timeout customizado por requisição (em segundos; 0 = ilimitado):
+.\zgrok.exe 8080 --timeout 600
+.\zgrok.exe 8080 --timeout 0
 ```
 
 > 💡 **Como funciona o chaveamento de múltiplos túneis:**
@@ -165,7 +170,7 @@ Exemplo do `server/config.json`:
   "public_url_prefix": "https://seudominio.com",
   "wildcard_subdomain": true,
   "subdomain_suffix": "-zgrok",
-  "request_timeout": 30,
+  "request_timeout": 300,
   "id_length": 6,
   "hide_tunnel_list": true
 }
@@ -186,6 +191,7 @@ Crie o arquivo `/etc/apache2/sites-available/zgrok.conf` (baseado em [apache/zgr
     SSLProxyEngine On
     ProxyPreserveHost On
     ProxyRequests Off
+    ProxyTimeout 600
 
     RequestHeader set X-Real-IP "%{REMOTE_ADDR}s"
     RequestHeader set X-Forwarded-For "%{REMOTE_ADDR}s"

@@ -1,5 +1,6 @@
 {
   "server_ws_url": "wss://zgrok.meudominio.com/zgrok-ws",
   "auth_token": "",
-  "default_local_host": "127.0.0.1"
+  "default_local_host": "127.0.0.1",
+  "request_timeout": 300
 }

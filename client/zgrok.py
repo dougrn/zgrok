@@ -15,6 +15,7 @@ import os
 import sys
 import time
 from datetime import datetime
+from typing import Optional
 import aiohttp
 
 # Configurar suporte a cores ANSI e UTF-8 no Windows
@@ -55,8 +56,16 @@ def clear_screen():
 DEFAULT_CONFIG = {
     "server_ws_url": "ws://127.0.0.1:8080/zgrok-ws",
     "auth_token": "",
-    "default_local_host": "127.0.0.1"
+    "default_local_host": "127.0.0.1",
+    "request_timeout": 300
 }
+
+def parse_timeout(value) -> Optional[float]:
+    """Converte o timeout configurado em segundos (<= 0 ou None = sem timeout)."""
+    if value is None or value == "":
+        return None
+    val = float(value)
+    return None if val <= 0 else val
 
 def get_possible_config_paths():
     """Retorna locais prováveis onde o config.json pode estar."""
@@ -190,7 +199,7 @@ async def handle_request(req_data: dict, local_base: str, session: aiohttp.Clien
             "body_b64": base64.b64encode(f"502 Bad Gateway: falha ao conectar no host local ({e})".encode("utf-8")).decode("utf-8")
         })
 
-async def run_tunnel(port: int, local_host: str, server_ws: str, token: str, requested_id: str = ""):
+async def run_tunnel(port: int, local_host: str, server_ws: str, token: str, requested_id: str = "", request_timeout: Optional[float] = 300.0):
     local_base = f"http://{local_host}:{port}"
     reconnect_delay = 3
 
@@ -199,13 +208,17 @@ async def run_tunnel(port: int, local_host: str, server_ws: str, token: str, req
         params.append(f"token={token}")
     if requested_id:
         params.append(f"id={requested_id}")
+    params.append(f"timeout={'0' if request_timeout is None else f'{request_timeout:g}'}")
     query = f"?{'&'.join(params)}" if params else ""
     full_ws_url = f"{server_ws}{query}"
+
+    client_timeout = aiohttp.ClientTimeout(total=request_timeout)
+    timeout_label = "Ilimitado" if request_timeout is None else f"{request_timeout:g}s"
 
     while True:
         try:
             print(f"\n{Colors.DIM}[*] Conectando ao servidor zgrok ({server_ws})...{Colors.RESET}")
-            async with aiohttp.ClientSession() as http_client:
+            async with aiohttp.ClientSession(timeout=client_timeout) as http_client:
                 async with http_client.ws_connect(full_ws_url, heartbeat=15.0) as ws:
                     init_msg = await ws.receive_json(timeout=10.0)
                     if init_msg.get("type") == "error":
@@ -222,6 +235,7 @@ async def run_tunnel(port: int, local_host: str, server_ws: str, token: str, req
                     print(f"  {Colors.BOLD}Túnel ID:{Colors.RESET}      {Colors.YELLOW}{tunnel_id}{Colors.RESET}")
                     print(f"  {Colors.BOLD}Forwarding:{Colors.RESET}    {Colors.GREEN}{Colors.BOLD}{public_url}{Colors.RESET} -> {Colors.CYAN}{local_base}{Colors.RESET}")
                     print(f"  {Colors.BOLD}Servidor VPS:{Colors.RESET}  {server_ws}")
+                    print(f"  {Colors.BOLD}Timeout:{Colors.RESET}       {timeout_label}")
                     print(f"\n{Colors.DIM}{'-' * 70}{Colors.RESET}")
                     print(f"{Colors.BOLD}{'HORA':<10} {'METODO':<7} {'PATH':<38} {'STATUS':<14} {'DURACAO'}{Colors.RESET}")
                     print(f"{Colors.DIM}{'-' * 70}{Colors.RESET}")
@@ -259,6 +273,7 @@ def parse_args():
     parser.add_argument("--server", default=None, help="Endereço WebSocket do servidor zgrok (ex: wss://meudominio.com/zgrok-ws)")
     parser.add_argument("--token", default=None, help="Token de autenticação configurado no servidor")
     parser.add_argument("--id", default="", help="ID customizado para o túnel (opcional, por padrão é gerado automaticamente)")
+    parser.add_argument("--timeout", type=float, default=None, help="Timeout por requisição em segundos (padrão: 300; use 0 para ilimitado)")
 
     return parser.parse_args()
 
@@ -278,6 +293,12 @@ def main():
     local_host = args.host or config.get("default_local_host", "127.0.0.1")
     server_ws = args.server or config.get("server_ws_url", "ws://127.0.0.1:8080/zgrok-ws")
     token = args.token if args.token is not None else config.get("auth_token", "")
+    raw_timeout = args.timeout if args.timeout is not None else config.get("request_timeout", 300)
+    try:
+        request_timeout = parse_timeout(raw_timeout)
+    except (TypeError, ValueError):
+        print(f"{Colors.RED}Erro: Timeout inválido ({raw_timeout}). Informe um número em segundos (ou 0 para ilimitado).{Colors.RESET}")
+        sys.exit(1)
 
     try:
         asyncio.run(run_tunnel(
@@ -285,7 +306,8 @@ def main():
             local_host=local_host,
             server_ws=server_ws,
             token=token,
-            requested_id=args.id
+            requested_id=args.id,
+            request_timeout=request_timeout
         ))
     except KeyboardInterrupt:
         print(f"\n{Colors.YELLOW}[*] zgrok encerrado.{Colors.RESET}")

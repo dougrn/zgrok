@@ -29,7 +29,7 @@ DEFAULT_CONFIG = {
     "port": 8080,
     "auth_token": "",  # Deixe vazio para desativar ou defina um token secreto
     "public_url_prefix": "https://meudominio.com/zgrok",
-    "request_timeout": 30,
+    "request_timeout": 300,
     "id_length": 6,
     "wildcard_subdomain": False,
     "subdomain_suffix": "-zgrok",
@@ -88,10 +88,24 @@ async def ws_tunnel_handler(request: web.Request) -> web.WebSocketResponse:
     else:
         tunnel_id = generate_tunnel_id(config.get("id_length", 6))
 
+    # Timeout customizado opcional enviado pelo cliente (em segundos; <= 0 = sem timeout)
+    default_timeout = config.get("request_timeout", 300)
+    raw_timeout = request.query.get("timeout", "").strip()
+    tunnel_timeout: Optional[float] = default_timeout
+    if raw_timeout:
+        try:
+            parsed_timeout = float(raw_timeout)
+            tunnel_timeout = None if parsed_timeout <= 0 else parsed_timeout
+        except ValueError:
+            logger.warning(f"Timeout inválido recebido do cliente ({raw_timeout}); usando padrão ({default_timeout}s).")
+    elif tunnel_timeout is not None and tunnel_timeout <= 0:
+        tunnel_timeout = None
+
     active_tunnels[tunnel_id] = {
         "ws": ws,
         "created_at": time.time(),
-        "remote": request.remote
+        "remote": request.remote,
+        "request_timeout": tunnel_timeout
     }
 
     public_base = config.get("public_url_prefix", "").rstrip("/")
@@ -112,7 +126,8 @@ async def ws_tunnel_handler(request: web.Request) -> web.WebSocketResponse:
         # Link exclusivo com o ID do túnel sem /zgrok (ex: https://zgrok.meudominio.com/frontend/)
         public_url = f"{public_base}/{tunnel_id}/"
 
-    logger.info(f"[+] Novo túnel registrado: {tunnel_id} ({request.remote}) -> {public_url}")
+    timeout_label = "ilimitado" if tunnel_timeout is None else f"{tunnel_timeout:g}s"
+    logger.info(f"[+] Novo túnel registrado: {tunnel_id} ({request.remote}, timeout={timeout_label}) -> {public_url}")
 
     # Notificar cliente local com o tunnel_id e a URL pública
     await ws.send_json({
@@ -211,7 +226,9 @@ async def forward_to_tunnel(tunnel_id: str, subpath: str, request: web.Request) 
 
     try:
         await ws.send_json(req_payload)
-        timeout = config.get("request_timeout", 30)
+        timeout = tunnel.get("request_timeout", config.get("request_timeout", 300))
+        if timeout is not None and timeout <= 0:
+            timeout = None
         res_payload = await asyncio.wait_for(future, timeout=timeout)
     except asyncio.TimeoutError:
         pending_responses.pop(request_id, None)
