@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/cover.png" alt="zgrok" width="100%" />
+
 # ⚡ zgrok
 
 **Túnel reverso pessoal, seguro e de código aberto — a sua própria alternativa ao ngrok.**
