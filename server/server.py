@@ -33,7 +33,12 @@ DEFAULT_CONFIG = {
     "id_length": 6,
     "wildcard_subdomain": False,
     "subdomain_suffix": "-zgrok",
-    "hide_tunnel_list": True
+    "hide_tunnel_list": True,
+    "tcp_enabled": True,
+    "tcp_bind_host": "0.0.0.0",
+    "tcp_port_start": 20000,
+    "tcp_port_end": 20100,
+    "tcp_public_host": ""
 }
 
 def load_config() -> dict:
@@ -48,9 +53,14 @@ def load_config() -> dict:
 
 config = load_config()
 
-# Gerenciamento de túneis
+# Gerenciamento de túneis HTTP
 # tunnel_id -> {'ws': WebSocketResponse, 'created_at': float, 'remote': str}
 active_tunnels: Dict[str, dict] = {}
+
+# Gerenciamento de túneis TCP
+# tunnel_id -> {'ws': WebSocketResponse, 'server': asyncio.Server, 'port': int, 'conns': dict, 'created_at': float, 'remote': str}
+active_tcp_tunnels: Dict[str, dict] = {}
+TCP_CHUNK_SIZE = 65536
 
 # request_id -> asyncio.Future
 pending_responses: Dict[str, asyncio.Future] = {}
@@ -59,8 +69,251 @@ def generate_tunnel_id(length: int = 6) -> str:
     alphabet = string.ascii_lowercase + string.digits
     while True:
         tid = "".join(secrets.choice(alphabet) for _ in range(length))
-        if tid not in active_tunnels:
+        if tid not in active_tunnels and tid not in active_tcp_tunnels:
             return tid
+
+def get_tcp_public_host(request: web.Request) -> str:
+    configured = str(config.get("tcp_public_host", "")).strip()
+    if configured:
+        return configured
+    public_base = config.get("public_url_prefix", "").strip()
+    if public_base:
+        cleaned = public_base.replace("https://", "").replace("http://", "").split("/")[0]
+        if cleaned:
+            return cleaned.split(":")[0]
+    return request.host.split(":")[0]
+
+async def close_tcp_conn(tunnel_id: str, conn_id: str, notify_client: bool = False):
+    """Fecha uma conexão TCP individual e remove os recursos associados."""
+    tunnel = active_tcp_tunnels.get(tunnel_id)
+    if not tunnel:
+        return
+    conn = tunnel["conns"].pop(conn_id, None)
+    if not conn:
+        return
+
+    task: Optional[asyncio.Task] = conn.get("task")
+    if task and task is not asyncio.current_task() and not task.done():
+        task.cancel()
+
+    writer: Optional[asyncio.StreamWriter] = conn.get("writer")
+    if writer and not writer.is_closing():
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+    if notify_client:
+        ws: web.WebSocketResponse = tunnel["ws"]
+        if not ws.closed:
+            try:
+                await ws.send_json({"type": "tcp_close", "conn_id": conn_id})
+            except Exception:
+                pass
+
+async def pump_tcp_to_ws(tunnel_id: str, conn_id: str, reader: asyncio.StreamReader, ready_event: asyncio.Event):
+    """Aguarda confirmação do cliente e encaminha bytes da conexão TCP externa para o WebSocket."""
+    try:
+        await asyncio.wait_for(ready_event.wait(), timeout=15.0)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        await close_tcp_conn(tunnel_id, conn_id, notify_client=True)
+        return
+
+    tunnel = active_tcp_tunnels.get(tunnel_id)
+    if not tunnel:
+        return
+    ws: web.WebSocketResponse = tunnel["ws"]
+
+    try:
+        while True:
+            data = await reader.read(TCP_CHUNK_SIZE)
+            if not data:
+                break
+            if ws.closed:
+                break
+            await ws.send_json({
+                "type": "tcp_data",
+                "conn_id": conn_id,
+                "data_b64": base64.b64encode(data).decode("ascii")
+            })
+    except asyncio.CancelledError:
+        return
+    except Exception as e:
+        logger.debug(f"Erro no stream TCP->WS ({tunnel_id}/{conn_id}): {e}")
+    finally:
+        await close_tcp_conn(tunnel_id, conn_id, notify_client=True)
+
+async def start_tcp_listener(tunnel_id: str, ws: web.WebSocketResponse, requested_port: Optional[int] = None):
+    """Inicia um listener TCP na faixa configurada e retorna (server, port)."""
+    bind_host = config.get("tcp_bind_host", "0.0.0.0")
+    port_start = int(config.get("tcp_port_start", 20000))
+    port_end = int(config.get("tcp_port_end", 20100))
+
+    if port_start > port_end:
+        raise ValueError(f"Faixa de portas TCP inválida: {port_start}-{port_end}")
+
+    used_ports = {info["port"] for info in active_tcp_tunnels.values()}
+
+    if requested_port is not None:
+        if requested_port < port_start or requested_port > port_end:
+            raise ValueError(f"Porta {requested_port} fora da faixa permitida ({port_start}-{port_end}).")
+        if requested_port in used_ports:
+            raise RuntimeError(f"A porta TCP {requested_port} já está em uso por outro túnel.")
+        candidates = [requested_port]
+    else:
+        candidates = [p for p in range(port_start, port_end + 1) if p not in used_ports]
+
+    async def on_tcp_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        tunnel = active_tcp_tunnels.get(tunnel_id)
+        if not tunnel or ws.closed:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return
+
+        conn_id = uuid.uuid4().hex[:12]
+        peer = writer.get_extra_info("peername")
+        remote_str = f"{peer[0]}:{peer[1]}" if peer else "desconhecido"
+        ready_event = asyncio.Event()
+
+        tunnel["conns"][conn_id] = {
+            "writer": writer,
+            "ready": ready_event,
+            "task": None
+        }
+
+        try:
+            await ws.send_json({
+                "type": "tcp_open",
+                "conn_id": conn_id,
+                "remote": remote_str
+            })
+        except Exception:
+            await close_tcp_conn(tunnel_id, conn_id, notify_client=False)
+            return
+
+        task = asyncio.create_task(pump_tcp_to_ws(tunnel_id, conn_id, reader, ready_event))
+        if conn_id in tunnel["conns"]:
+            tunnel["conns"][conn_id]["task"] = task
+
+    last_err = None
+    for port in candidates:
+        try:
+            server = await asyncio.start_server(on_tcp_client, host=bind_host, port=port)
+            return server, port
+        except OSError as e:
+            last_err = e
+            continue
+
+    raise RuntimeError(f"Nenhuma porta TCP disponível na faixa {port_start}-{port_end} ({last_err}).")
+
+async def handle_ws_tcp_tunnel(request: web.Request, ws: web.WebSocketResponse) -> web.WebSocketResponse:
+    """Gerencia o ciclo de vida de um túnel TCP reverso sobre o WebSocket."""
+    if not config.get("tcp_enabled", True):
+        await ws.send_json({"type": "error", "message": "Túneis TCP estão desativados no servidor."})
+        await ws.close()
+        return ws
+
+    requested_id = request.query.get("id", "").strip().lower()
+    if requested_id and requested_id not in active_tunnels and requested_id not in active_tcp_tunnels:
+        tunnel_id = requested_id
+    else:
+        tunnel_id = generate_tunnel_id(config.get("id_length", 6))
+
+    raw_port = request.query.get("port", "").strip()
+    requested_port: Optional[int] = None
+    if raw_port and raw_port != "0":
+        try:
+            requested_port = int(raw_port)
+        except ValueError:
+            await ws.send_json({"type": "error", "message": f"Porta TCP solicitada inválida: {raw_port}"})
+            await ws.close()
+            return ws
+
+    try:
+        tcp_server, public_port = await start_tcp_listener(tunnel_id, ws, requested_port)
+    except Exception as e:
+        logger.warning(f"Falha ao abrir túnel TCP ({tunnel_id}): {e}")
+        await ws.send_json({"type": "error", "message": str(e)})
+        await ws.close()
+        return ws
+
+    active_tcp_tunnels[tunnel_id] = {
+        "ws": ws,
+        "server": tcp_server,
+        "port": public_port,
+        "conns": {},
+        "created_at": time.time(),
+        "remote": request.remote
+    }
+
+    public_host = get_tcp_public_host(request)
+    public_url = f"tcp://{public_host}:{public_port}"
+    logger.info(f"[+] Novo túnel TCP registrado: {tunnel_id} ({request.remote}) -> {public_url}")
+
+    await ws.send_json({
+        "type": "init_ok",
+        "mode": "tcp",
+        "tunnel_id": tunnel_id,
+        "public_port": public_port,
+        "public_url": public_url
+    })
+
+    try:
+        async for msg in ws:
+            if msg.type == WSMsgType.TEXT:
+                try:
+                    payload = json.loads(msg.data)
+                    msg_type = payload.get("type")
+                    conn_id = payload.get("conn_id")
+
+                    if msg_type == "tcp_open_ok" and conn_id:
+                        conn = active_tcp_tunnels.get(tunnel_id, {}).get("conns", {}).get(conn_id)
+                        if conn:
+                            conn["ready"].set()
+                    elif msg_type == "tcp_data" and conn_id:
+                        conn = active_tcp_tunnels.get(tunnel_id, {}).get("conns", {}).get(conn_id)
+                        if conn:
+                            data_b64 = payload.get("data_b64", "")
+                            if data_b64:
+                                writer: asyncio.StreamWriter = conn["writer"]
+                                if not writer.is_closing():
+                                    try:
+                                        writer.write(base64.b64decode(data_b64))
+                                        await writer.drain()
+                                    except Exception:
+                                        await close_tcp_conn(tunnel_id, conn_id, notify_client=True)
+                    elif msg_type == "tcp_close" and conn_id:
+                        await close_tcp_conn(tunnel_id, conn_id, notify_client=False)
+                    elif msg_type == "ping":
+                        await ws.send_json({"type": "pong"})
+                except json.JSONDecodeError:
+                    logger.warning("Mensagem JSON inválida recebida do cliente WebSocket (TCP)")
+            elif msg.type == WSMsgType.ERROR:
+                logger.error(f"Erro no WebSocket do túnel TCP {tunnel_id}: {ws.exception()}")
+                break
+    finally:
+        tunnel = active_tcp_tunnels.pop(tunnel_id, None)
+        if tunnel:
+            tcp_srv: asyncio.Server = tunnel["server"]
+            tcp_srv.close()
+            for cid, conn in list(tunnel["conns"].items()):
+                task: Optional[asyncio.Task] = conn.get("task")
+                if task and not task.done():
+                    task.cancel()
+                writer: Optional[asyncio.StreamWriter] = conn.get("writer")
+                if writer and not writer.is_closing():
+                    writer.close()
+            try:
+                await tcp_srv.wait_closed()
+            except Exception:
+                pass
+            logger.info(f"[-] Túnel TCP desconectado: {tunnel_id} (porta {public_port})")
+
+    return ws
 
 async def ws_tunnel_handler(request: web.Request) -> web.WebSocketResponse:
     """Endpoint WebSocket onde o cliente local conecta para registrar o túnel."""
@@ -75,6 +328,11 @@ async def ws_tunnel_handler(request: web.Request) -> web.WebSocketResponse:
         await ws.send_json({"type": "error", "message": "Token de autenticação inválido"})
         await ws.close()
         return ws
+
+    # Modo TCP bruto (ex: zgrok tcp 5432)
+    tunnel_mode = request.query.get("mode", "http").strip().lower()
+    if tunnel_mode == "tcp":
+        return await handle_ws_tcp_tunnel(request, ws)
 
     # ID automático (ou customizado opcional)
     requested_id = request.query.get("id", "").strip().lower()

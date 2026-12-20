@@ -7,5 +7,10 @@
   "subdomain_suffix": "-zgrok",
   "request_timeout": 300,
   "id_length": 6,
-  "hide_tunnel_list": true
+  "hide_tunnel_list": true,
+  "tcp_enabled": true,
+  "tcp_bind_host": "0.0.0.0",
+  "tcp_port_start": 20000,
+  "tcp_port_end": 20100,
+  "tcp_public_host": ""
 }

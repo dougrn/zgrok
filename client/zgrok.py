@@ -4,6 +4,7 @@ zgrok - Cliente CLI de Túnel Reverso Pessoal
 Conecta à VPS e encaminha o tráfego externo para a porta local.
 Exemplo de uso:
     python zgrok.py http 3000
+    python zgrok.py tcp 5432
     python zgrok.py 3000
 """
 
@@ -199,6 +200,173 @@ async def handle_request(req_data: dict, local_base: str, session: aiohttp.Clien
             "body_b64": base64.b64encode(f"502 Bad Gateway: falha ao conectar no host local ({e})".encode("utf-8")).decode("utf-8")
         })
 
+TCP_CHUNK_SIZE = 65536
+
+def log_tcp_event(event: str, conn_id: str, detail: str = ""):
+    now = datetime.now().strftime("%H:%M:%S")
+    color = Colors.GREEN if event == "OPEN" else (Colors.YELLOW if event == "CLOSE" else Colors.RED)
+    extra = f" {Colors.DIM}{detail}{Colors.RESET}" if detail else ""
+    print(f"{Colors.DIM}[{now}]{Colors.RESET} {color}{event:<6}{Colors.RESET} conn={conn_id}{extra}")
+
+async def close_local_tcp(conns: dict, conn_id: str, ws: aiohttp.ClientWebSocketResponse, notify_server: bool = False):
+    conn = conns.pop(conn_id, None)
+    if not conn:
+        return
+
+    task: Optional[asyncio.Task] = conn.get("task")
+    if task and task is not asyncio.current_task() and not task.done():
+        task.cancel()
+
+    writer: Optional[asyncio.StreamWriter] = conn.get("writer")
+    if writer and not writer.is_closing():
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+    if notify_server and not ws.closed:
+        try:
+            await ws.send_json({"type": "tcp_close", "conn_id": conn_id})
+        except Exception:
+            pass
+
+    duration_ms = (time.time() - conn.get("started_at", time.time())) * 1000
+    log_tcp_event("CLOSE", conn_id, f"({conn.get('remote', '')} | {duration_ms:.1f}ms)")
+
+async def open_local_tcp(conn_id: str, remote: str, local_host: str, local_port: int, conns: dict, ws: aiohttp.ClientWebSocketResponse):
+    try:
+        reader, writer = await asyncio.open_connection(local_host, local_port)
+    except Exception as e:
+        log_tcp_event("ERROR", conn_id, f"Falha ao conectar em {local_host}:{local_port}: {e}")
+        if not ws.closed:
+            try:
+                await ws.send_json({"type": "tcp_close", "conn_id": conn_id})
+            except Exception:
+                pass
+        return
+
+    conns[conn_id] = {
+        "writer": writer,
+        "remote": remote,
+        "started_at": time.time(),
+        "task": None
+    }
+    log_tcp_event("OPEN", conn_id, f"origem={remote} -> {local_host}:{local_port}")
+
+    try:
+        await ws.send_json({"type": "tcp_open_ok", "conn_id": conn_id})
+    except Exception:
+        await close_local_tcp(conns, conn_id, ws, notify_server=False)
+        return
+
+    async def pump_local_to_ws():
+        try:
+            while True:
+                data = await reader.read(TCP_CHUNK_SIZE)
+                if not data or ws.closed:
+                    break
+                await ws.send_json({
+                    "type": "tcp_data",
+                    "conn_id": conn_id,
+                    "data_b64": base64.b64encode(data).decode("ascii")
+                })
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            pass
+        finally:
+            await close_local_tcp(conns, conn_id, ws, notify_server=True)
+
+    task = asyncio.create_task(pump_local_to_ws())
+    if conn_id in conns:
+        conns[conn_id]["task"] = task
+
+async def run_tcp_tunnel(port: int, local_host: str, server_ws: str, token: str, requested_id: str = "", remote_port: int = 0):
+    local_base = f"tcp://{local_host}:{port}"
+    reconnect_delay = 3
+
+    params = ["mode=tcp"]
+    if token:
+        params.append(f"token={token}")
+    if requested_id:
+        params.append(f"id={requested_id}")
+    if remote_port and remote_port > 0:
+        params.append(f"port={remote_port}")
+    full_ws_url = f"{server_ws}?{'&'.join(params)}"
+
+    while True:
+        conns = {}
+        try:
+            print(f"\n{Colors.DIM}[*] Conectando ao servidor zgrok TCP ({server_ws})...{Colors.RESET}")
+            async with aiohttp.ClientSession() as http_client:
+                async with http_client.ws_connect(full_ws_url, heartbeat=15.0) as ws:
+                    init_msg = await ws.receive_json(timeout=10.0)
+                    if init_msg.get("type") == "error":
+                        print(f"{Colors.RED}[!] Erro do servidor: {init_msg.get('message')}{Colors.RESET}")
+                        return
+
+                    tunnel_id = init_msg.get("tunnel_id", "")
+                    public_url = init_msg.get("public_url", "")
+
+                    clear_screen()
+                    print(f"{Colors.CYAN}{Colors.BOLD}zgrok{Colors.RESET} - Túnel Reverso Pessoal {Colors.YELLOW}[TCP]{Colors.RESET}\n")
+                    print(f"  {Colors.BOLD}Status:{Colors.RESET}        {Colors.GREEN}[Online]{Colors.RESET}")
+                    print(f"  {Colors.BOLD}Túnel ID:{Colors.RESET}      {Colors.YELLOW}{tunnel_id}{Colors.RESET}")
+                    print(f"  {Colors.BOLD}Forwarding:{Colors.RESET}    {Colors.GREEN}{Colors.BOLD}{public_url}{Colors.RESET} -> {Colors.CYAN}{local_base}{Colors.RESET}")
+                    print(f"  {Colors.BOLD}Servidor VPS:{Colors.RESET}  {server_ws}")
+                    print(f"\n{Colors.DIM}{'-' * 70}{Colors.RESET}")
+                    print(f"{Colors.BOLD}{'HORA':<10} {'EVENTO':<7} {'DETALHES'}{Colors.RESET}")
+                    print(f"{Colors.DIM}{'-' * 70}{Colors.RESET}")
+
+                    try:
+                        async for msg in ws:
+                            if msg.type == aiohttp.WSMsgType.TEXT:
+                                payload = json.loads(msg.data)
+                                msg_type = payload.get("type")
+                                conn_id = payload.get("conn_id")
+
+                                if msg_type == "tcp_open" and conn_id:
+                                    asyncio.create_task(
+                                        open_local_tcp(
+                                            conn_id=conn_id,
+                                            remote=payload.get("remote", ""),
+                                            local_host=local_host,
+                                            local_port=port,
+                                            conns=conns,
+                                            ws=ws
+                                        )
+                                    )
+                                elif msg_type == "tcp_data" and conn_id:
+                                    conn = conns.get(conn_id)
+                                    if conn:
+                                        data_b64 = payload.get("data_b64", "")
+                                        if data_b64:
+                                            writer: asyncio.StreamWriter = conn["writer"]
+                                            if not writer.is_closing():
+                                                try:
+                                                    writer.write(base64.b64decode(data_b64))
+                                                    await writer.drain()
+                                                except Exception:
+                                                    await close_local_tcp(conns, conn_id, ws, notify_server=True)
+                                elif msg_type == "tcp_close" and conn_id:
+                                    await close_local_tcp(conns, conn_id, ws, notify_server=False)
+                            elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                                break
+                    finally:
+                        for cid in list(conns.keys()):
+                            await close_local_tcp(conns, cid, ws, notify_server=False)
+
+        except aiohttp.ClientConnectorError as e:
+            print(f"{Colors.RED}[!] Falha de conexão com a VPS: {e}{Colors.RESET}")
+        except asyncio.TimeoutError:
+            print(f"{Colors.RED}[!] Timeout de comunicação com o servidor.{Colors.RESET}")
+        except Exception as e:
+            print(f"{Colors.RED}[!] Conexão interrompida: {e}{Colors.RESET}")
+
+        print(f"{Colors.DIM}[*] Tentando reconectar em {reconnect_delay} segundos... (Ctrl+C para sair){Colors.RESET}")
+        await asyncio.sleep(reconnect_delay)
+
 async def run_tunnel(port: int, local_host: str, server_ws: str, token: str, requested_id: str = "", request_timeout: Optional[float] = 300.0):
     local_base = f"http://{local_host}:{port}"
     reconnect_delay = 3
@@ -264,16 +432,17 @@ def parse_args():
     parser = argparse.ArgumentParser(
         description="zgrok - Túnel reverso pessoal (alternativa ngrok)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Exemplos:\n  zgrok http 3000\n  zgrok 3000\n  zgrok 5010"
+        epilog="Exemplos:\n  zgrok http 3000\n  zgrok tcp 5432\n  zgrok tcp 5432 --remote-port 20001\n  zgrok 3000"
     )
 
-    parser.add_argument("protocol_or_port", help="Protocolo ('http') ou porta local diretamente (ex: 3000)")
+    parser.add_argument("protocol_or_port", help="Protocolo ('http' ou 'tcp') ou porta local diretamente (ex: 3000)")
     parser.add_argument("port", nargs="?", type=int, default=None, help="Porta local quando o protocolo é informado (ex: 3000)")
     parser.add_argument("--host", default=None, help="Host local de destino (padrão: 127.0.0.1)")
     parser.add_argument("--server", default=None, help="Endereço WebSocket do servidor zgrok (ex: wss://meudominio.com/zgrok-ws)")
     parser.add_argument("--token", default=None, help="Token de autenticação configurado no servidor")
     parser.add_argument("--id", default="", help="ID customizado para o túnel (opcional, por padrão é gerado automaticamente)")
-    parser.add_argument("--timeout", type=float, default=None, help="Timeout por requisição em segundos (padrão: 300; use 0 para ilimitado)")
+    parser.add_argument("--remote-port", type=int, default=0, help="Porta pública desejada na VPS no modo tcp (0 = automática)")
+    parser.add_argument("--timeout", type=float, default=None, help="Timeout por requisição em segundos no modo http (padrão: 300; use 0 para ilimitado)")
 
     return parser.parse_args()
 
@@ -281,18 +450,35 @@ def main():
     args = parse_args()
     config = load_config()
 
+    mode = "http"
     if args.protocol_or_port.isdigit():
         local_port = int(args.protocol_or_port)
-    elif args.port is not None:
+    elif args.protocol_or_port.lower() in ("http", "tcp") and args.port is not None:
+        mode = args.protocol_or_port.lower()
         local_port = args.port
     else:
-        print(f"{Colors.RED}Erro: Porta local inválida.{Colors.RESET}")
-        print("Uso correto: zgrok http 3000  OU  zgrok 3000")
+        print(f"{Colors.RED}Erro: Protocolo ou porta local inválida.{Colors.RESET}")
+        print("Uso correto: zgrok http 3000  OU  zgrok tcp 5432  OU  zgrok 3000")
         sys.exit(1)
 
     local_host = args.host or config.get("default_local_host", "127.0.0.1")
     server_ws = args.server or config.get("server_ws_url", "ws://127.0.0.1:8080/zgrok-ws")
     token = args.token if args.token is not None else config.get("auth_token", "")
+
+    if mode == "tcp":
+        try:
+            asyncio.run(run_tcp_tunnel(
+                port=local_port,
+                local_host=local_host,
+                server_ws=server_ws,
+                token=token,
+                requested_id=args.id,
+                remote_port=args.remote_port
+            ))
+        except KeyboardInterrupt:
+            print(f"\n{Colors.YELLOW}[*] zgrok encerrado.{Colors.RESET}")
+        return
+
     raw_timeout = args.timeout if args.timeout is not None else config.get("request_timeout", 300)
     try:
         request_timeout = parse_timeout(raw_timeout)

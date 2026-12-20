@@ -20,6 +20,7 @@ Exponha aplicações locais (`localhost`) para a internet através da sua própr
 - 🚀 **Roteamento Inteligente & Suporte Nativo a SPAs:** Ao clicar no link do túnel (`/zgrok/{id}/`), o servidor grava um cookie de sessão (`zgrok_tunnel`) e redireciona automaticamente para a raiz (`/`). Isso evita qualquer erro 404 de roteamento no React Router, Vue Router, Inertia ou Vite.
 - ⚡ **Atalho Direto & Dashboard Seletor:** Se houver apenas 1 túnel ativo, o acesso direto à raiz (`https://zgrok.meudominio.com/`) atalha imediatamente para ele. Se houver múltiplos, exibe uma tela visual interativa para seleção e permite alternar a qualquer momento acessando `/zgrok-switch`.
 - 🔌 **Webhooks & APIs Diretas:** Chamadas de APIs e webhooks de terceiros (POST/PUT/JSON) em rotas como `/zgrok/{id}/webhook` são encaminhadas diretamente sem redirecionamento.
+- 🖧 **Túneis TCP Brutos (estilo `ngrok tcp`):** Exponha serviços não-HTTP (Postgres, MySQL, SSH, Redis, etc.) via `zgrok tcp <porta>`. O servidor abre uma porta na faixa configurada (`20000–20100` por padrão) e faz relay bidirecional de bytes sobre o mesmo túnel WebSocket.
 - 🌐 **Compatível com Subdomínio Wildcard:** Suporte nativo a `https://{id}.zgrok.meudominio.com/` estilo ngrok se configurado no DNS/Apache.
 - 🔒 **Seguro:** Conexão persistente criptografada via WebSocket (WSS) com suporte a token de autenticação opcional.
 - 💻 **Zero Portas Extras no Firewall:** O tráfego passa pelas portas padrão `80`/`443` gerenciadas pelo Apache na VPS.
@@ -96,6 +97,10 @@ zgrok/
 # Ou definindo um timeout customizado por requisição (em segundos; 0 = ilimitado):
 .\zgrok.exe 8080 --timeout 600
 .\zgrok.exe 8080 --timeout 0
+
+# Ou abrindo um túnel TCP para serviços não-HTTP (Postgres, MySQL, SSH, Redis...):
+.\zgrok.exe tcp 5432
+.\zgrok.exe tcp 5432 --remote-port 20001
 ```
 
 > 💡 **Como funciona o chaveamento de múltiplos túneis:**
@@ -172,12 +177,18 @@ Exemplo do `server/config.json`:
   "subdomain_suffix": "-zgrok",
   "request_timeout": 300,
   "id_length": 6,
-  "hide_tunnel_list": true
+  "hide_tunnel_list": true,
+  "tcp_enabled": true,
+  "tcp_bind_host": "0.0.0.0",
+  "tcp_port_start": 20000,
+  "tcp_port_end": 20100,
+  "tcp_public_host": ""
 }
 ```
 
 > 🔒 **Privacidade & Segurança (Modo Secreto):** Com `"hide_tunnel_list": true`, o servidor **nunca lista** quais túneis estão conectados e desativa o painel `/switch`. Qualquer acesso a domínios ou caminhos inexistentes retorna um erro 404 neutro sem expor nenhuma informação.
 > 💡 **Modo Wildcard (ngrok-style):** Com `"wildcard_subdomain": true` e `"subdomain_suffix": "-zgrok"`, cada túnel aberto recebe uma URL exclusiva no formato `https://{id}-zgrok.seudominio.com/` com certificado SSL da Cloudflare.
+> 🖧 **Portas para Túnel TCP (`zgrok tcp`):** Libere no firewall da VPS (e no painel do provedor, se houver) a faixa `20000:20100/tcp` (ex.: `sudo ufw allow 20000:20100/tcp`). Como o proxy laranja da Cloudflare não repassa portas TCP arbitrárias, defina `"tcp_public_host"` com um subdomínio sem proxy (nuvem cinza / DNS only) ou o IP da VPS.
 
 ### 3. Configurar o Apache (Subdomínio Dedicado)
 
